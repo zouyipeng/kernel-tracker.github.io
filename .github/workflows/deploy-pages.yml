@@ -16,10 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
     runs-on: ubuntu-latest
     env:
       NEXT_PUBLIC_BASE_PATH: /kernel-tracker.github.io
@@ -43,10 +40,29 @@ jobs:
         run: npm run build
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: out
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy-first.outputs.page_url || steps.deployment.outputs.page_url }}
+    steps:
+      # 首次部署可能撞上 deploy-pages 的 artifact 列表延迟（actions/deploy-pages#451），
+      # 失败后等待若干秒重试一次。
       - name: Deploy to GitHub Pages
+        id: deploy-first
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+
+      - name: Wait for Pages artifact to propagate
+        if: steps.deploy-first.outcome == 'failure'
+        run: sleep 15
+
+      - name: Deploy to GitHub Pages (retry)
         id: deployment
-        uses: actions/deploy-pages@v4
+        if: steps.deploy-first.outcome == 'failure'
+        uses: actions/deploy-pages@v5
