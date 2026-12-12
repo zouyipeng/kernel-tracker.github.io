@@ -1,8 +1,17 @@
 'use client'
 
-import { useState, useEffect, useMemo, type ReactNode } from 'react'
+import {
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from 'react'
+import Link from 'next/link'
 import { dayDataApi, type SourceDayData, type Article } from '@/lib/api'
 import PenguinIcon from '@/components/PenguinIcon'
+import Collapsible from '@/components/Collapsible'
+import { prefersReducedMotion } from '@/lib/spring'
 import ReactMarkdown from 'react-markdown'
 
 const TYPE_ORDER: Record<string, number> = { feature: 0, bugfix: 1, other: 2 }
@@ -10,11 +19,6 @@ const TYPE_LABEL: Record<string, string> = {
   feature: 'Feature',
   bugfix: 'Bugfix',
   other: 'Other',
-}
-const TYPE_COLOR: Record<string, string> = {
-  feature: 'text-emerald-600',
-  bugfix: 'text-rose-600',
-  other: 'text-slate-500',
 }
 
 function sortArticles(articles: Article[], isGit: boolean) {
@@ -49,6 +53,107 @@ function summarizeBlock(markdown: string) {
   return { total, perf, bugfix }
 }
 
+// 把任意 ReactNode 摊平成纯文本，用于识别 `perf` / `bugfix` 这类标签
+function nodeText(node: ReactNode): string {
+  if (node == null || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(nodeText).join('')
+  if (typeof node === 'object' && 'props' in node) {
+    return nodeText((node as { props?: { children?: ReactNode } }).props?.children)
+  }
+  return ''
+}
+
+function hasCodeTag(node: ReactNode, tag: string): boolean {
+  if (node == null || typeof node === 'boolean') return false
+  if (typeof node === 'string' || typeof node === 'number') return false
+  if (Array.isArray(node)) return node.some(child => hasCodeTag(child, tag))
+  if (typeof node === 'object' && 'props' in node) {
+    const el = node as { type?: unknown; props?: { children?: ReactNode } }
+    if (el.type === 'code' && nodeText(el.props?.children).trim() === tag) return true
+    return hasCodeTag(el.props?.children, tag)
+  }
+  return false
+}
+
+function todayString(): string {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+}
+
+function subsystemCardId(title: string): string {
+  return `subsystem-${encodeURIComponent(title)}`
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function ChevronDown({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
+      <path
+        d="M5 7.5l5 5 5-5"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+function StatPill({
+  label,
+  value,
+  valueClassName,
+}: {
+  label: string
+  value: number | string
+  valueClassName?: string
+}) {
+  return (
+    // 移动端两列等宽，桌面端回到自然宽度的胶囊行
+    <span className="inline-flex w-full items-center justify-between gap-2 rounded-full border border-hairline-soft bg-white/70 px-3 py-1.5 text-[12.5px] leading-none sm:w-auto sm:justify-start">
+      <span className="text-ink-secondary">{label}</span>
+      <span className={`font-semibold tabular-nums ${valueClassName || 'text-ink'}`}>{value}</span>
+    </span>
+  )
+}
+
+function DashboardSkeleton() {
+  return (
+    <div className="min-h-screen bg-canvas">
+      <header className="material sticky top-0 z-40 border-b border-hairline-soft">
+        <div className="mx-auto flex h-14 max-w-3xl items-center gap-3 px-4 sm:px-6">
+          <div className="skeleton h-5 w-5 rounded-full bg-black/[0.06]" />
+          <div className="skeleton h-4 w-24 rounded-full bg-black/[0.06]" />
+          <div className="skeleton ml-auto h-9 w-28 rounded-full bg-black/[0.06]" />
+        </div>
+      </header>
+      <main className="mx-auto max-w-3xl px-4 py-10 sm:px-6">
+        <div className="skeleton h-3 w-24 rounded-full bg-black/[0.06]" />
+        <div className="skeleton mt-3 h-10 w-56 rounded-xl bg-black/[0.06]" />
+        <div className="mt-6 flex flex-wrap gap-2">
+          {[0, 1, 2, 3].map(i => (
+            <div key={i} className="skeleton h-7 w-24 rounded-full bg-black/[0.05]" />
+          ))}
+        </div>
+        <div className="skeleton mt-9 h-44 rounded-[20px] border border-hairline-soft bg-white/60" />
+        <div className="mt-4 space-y-3">
+          {[0, 1, 2].map(i => (
+            <div key={i} className="skeleton h-14 rounded-[16px] border border-hairline-soft bg-white/60" />
+          ))}
+        </div>
+      </main>
+    </div>
+  )
+}
+
 interface SourceDashboardProps {
   sourceName: string
   initialDate?: string
@@ -61,22 +166,26 @@ export default function SourceDashboard({ sourceName, initialDate }: SourceDashb
   const [selectedDate, setSelectedDate] = useState<string>(initialDate || '')
   // 子系统详情默认收起，只留一行徽章；点击标题或从总览跳转时展开。
   const [expandedBlocks, setExpandedBlocks] = useState<Record<string, boolean>>({})
+  // 快速切换日期时丢弃过期响应
+  const requestIdRef = useRef(0)
 
   const toggleBlock = (title: string) =>
     setExpandedBlocks(prev => ({ ...prev, [title]: !prev[title] }))
 
   const jumpToAnchor = (id: string) => {
-    const scroll = () =>
-      document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth'
+    const scrollTo = (targetId: string) =>
+      document.getElementById(targetId)?.scrollIntoView({ behavior, block: 'start' })
 
     if (!id.startsWith('subsystem-')) {
-      scroll()
+      scrollTo(id)
       return
     }
-    // 从总览点子系统名时先把目标卡片展开，再滚动，否则跳过去看到的还是收起的一行
-    const title = decodeURIComponent(id.slice('subsystem-'.length))
+    // 从总览点子系统名时先把目标卡片展开，再滚动，否则跳过去看到的还是收起的一行。
+    // 标题在 markdown 里可能是 URL 编码的（中文子系统），统一解码后再还原为 DOM id。
+    const title = safeDecode(id.slice('subsystem-'.length))
     setExpandedBlocks(prev => ({ ...prev, [title]: true }))
-    requestAnimationFrame(scroll)
+    requestAnimationFrame(() => scrollTo(subsystemCardId(title)))
   }
 
   const isGit = sourceData?.sourceType === 'git'
@@ -116,15 +225,18 @@ export default function SourceDashboard({ sourceName, initialDate }: SourceDashb
   }
 
   const loadData = async (dateStr: string) => {
+    const requestId = ++requestIdRef.current
     setLoading(true)
     try {
       const data = await dayDataApi.getSourceData(sourceName, dateStr)
+      if (requestId !== requestIdRef.current) return
       setSourceData(data)
     } catch (error) {
+      if (requestId !== requestIdRef.current) return
       console.error('加载数据失败:', error)
       setSourceData(null)
     } finally {
-      setLoading(false)
+      if (requestId === requestIdRef.current) setLoading(false)
     }
   }
 
@@ -153,6 +265,7 @@ export default function SourceDashboard({ sourceName, initialDate }: SourceDashb
   const deletions = sourceData?.stats?.deletions ?? articles.reduce((sum, a) => sum + (a.gitCommitData?.deletions || 0), 0)
   const displayName = sourceData?.sourceName || sourceName
   const summary = sourceData?.summary || ''
+
   const summaryBlocks = useMemo(() => {
     if (!summary.trim()) return []
     const lines = summary.split('\n')
@@ -182,167 +295,170 @@ export default function SourceDashboard({ sourceName, initialDate }: SourceDashb
     return blocks
   }, [summary])
 
-  const subsystemCardId = (title: string) => `subsystem-${encodeURIComponent(title)}`
+  const overviewBlocks = useMemo(
+    () => summaryBlocks.filter(b => b.isOverview),
+    [summaryBlocks],
+  )
+  const detailBlocks = useMemo(
+    () => summaryBlocks.filter(b => !b.isOverview),
+    [summaryBlocks],
+  )
+
   const subsystemTitles = useMemo(() => {
     return new Set(summaryBlocks.map(b => b.title).filter(t => t && t !== '总体'))
   }, [summaryBlocks])
 
+  const todayStr = todayString()
+  const isToday = selectedDate === todayStr
+
   const formatDateDisplay = (dateStr: string) => {
     const [year, month, day] = dateStr.split('-')
+    if (!year || !month || !day) return dateStr
     const date = new Date(parseInt(year), parseInt(month) - 1, parseInt(day))
     const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
-    const today = new Date()
-    const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
 
     if (dateStr === todayStr) {
-      return `今天 (${month}月${day}日 ${weekdays[date.getDay()]})`
+      return `今天 · ${month}月${day}日`
     }
     return `${month}月${day}日 ${weekdays[date.getDay()]}`
   }
 
   const categorySummaryComponents = {
+    // Markdown 的 H1 是「模型 | 日期范围」元信息，不是页面标题
     h1: ({ children }: { children?: ReactNode }) => (
-      <h1 className="text-base font-bold text-sky-700 mt-0 mb-3 border-l-4 border-sky-500 pl-3">{children}</h1>
+      <p className="text-[12.5px] font-medium tracking-wide text-ink-tertiary">{children}</p>
     ),
     h2: ({ children }: { children?: ReactNode }) => (
-      <h2 className="text-sm font-semibold text-sky-600 mt-4 mb-2 first:mt-0 border-l-4 border-sky-400 pl-2.5">{children}</h2>
+      <h2 className="mb-2 mt-5 text-[15px] font-semibold text-ink first:mt-0">{children}</h2>
     ),
     h3: ({ children }: { children?: ReactNode }) => {
-      const text =
-        typeof children === 'string'
-          ? children.trim()
-          : Array.isArray(children)
-            ? children.map(c => (typeof c === 'string' ? c : '')).join('').trim()
-            : ''
-
+      const text = nodeText(children).trim()
       const isSubsystemHeading = !!text && subsystemTitles.has(text)
 
       if (!isSubsystemHeading) {
         return (
-          <h3 className="text-sm font-bold text-sky-700 mt-3 mb-1.5 first:mt-0 border-l-2 border-sky-500/70 pl-2.5 [&_strong]:text-sky-800 [&_strong]:font-bold">
+          <h3 className="mb-1.5 mt-4 text-[14px] font-semibold text-ink first:mt-0 [&_strong]:text-ink">
             {children}
           </h3>
         )
       }
 
       return (
-        <h3 className="text-sm font-bold text-sky-700 mt-3 mb-1.5 first:mt-0 border-l-2 border-sky-500/70 pl-2.5">
+        <h3 className="mb-1.5 mt-4 text-[14px] font-semibold text-ink first:mt-0">
           <a
             href={`#${subsystemCardId(text)}`}
-            className="inline-flex items-center gap-1.5 hover:text-sky-800 transition-colors"
+            className="inline-flex items-center gap-1 text-accent transition-colors hover:text-accent-hover"
             onClick={e => {
               e.preventDefault()
-              const el = document.getElementById(subsystemCardId(text))
-              if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+              jumpToAnchor(subsystemCardId(text))
             }}
             title={`跳转到 ${text} 详情`}
             aria-label={`跳转到 ${text} 详情`}
           >
             <span>{text}</span>
-            <span className="text-sky-500 text-xs leading-none">↧</span>
+            <span className="translate-y-[1px] text-[12px] leading-none" aria-hidden="true">↧</span>
           </a>
         </h3>
       )
     },
     p: ({ children }: { children?: ReactNode }) => (
-      <p className="text-sm text-slate-600 my-1 leading-relaxed">{children}</p>
+      <p className="my-1 text-[14px] leading-[1.7] text-ink-secondary">{children}</p>
     ),
     ul: ({ children }: { children?: ReactNode }) => (
-      <ul className="text-sm text-slate-600 my-1 pl-4 list-disc space-y-0.5">{children}</ul>
+      <ul className="my-1 space-y-0.5">{children}</ul>
     ),
     ol: ({ children }: { children?: ReactNode }) => (
-      <ol className="text-sm text-slate-600 my-1 pl-4 list-decimal space-y-0.5">{children}</ol>
+      <ol className="my-1 list-decimal space-y-0.5 pl-4 text-[14px] text-ink-secondary">{children}</ol>
     ),
     li: ({ children }: { children?: ReactNode }) => {
-      const hasPerfTag = (node: ReactNode): boolean => {
-        if (!node) return false
-        if (typeof node === 'string') return node.includes('perf')
-        if (typeof node === 'number') return false
-        if (Array.isArray(node)) return node.some(hasPerfTag)
-        // React element
-        const anyNode = node as any
-        const type = anyNode?.type
-        const props = anyNode?.props
-        if (!props) return false
-        // `code` nodes render tags like `perf`
-        if (type === 'code') {
-          const codeText =
-            typeof props.children === 'string'
-              ? props.children
-              : Array.isArray(props.children)
-                ? props.children.map((c: any) => (typeof c === 'string' ? c : '')).join('')
-                : ''
-          return codeText.trim() === 'perf'
-        }
-        return hasPerfTag(props.children)
-      }
-
-      const isPerf = hasPerfTag(children)
+      const isPerf = hasCodeTag(children, 'perf')
+      const isBugfix = hasCodeTag(children, 'bugfix')
+      const tone = isPerf
+        ? 'border-perf/25 bg-perf-soft'
+        : isBugfix
+          ? 'border-bug/15 bg-bug-soft/50'
+          : 'border-transparent hover:bg-black/[0.025]'
 
       return (
         <li
-          className={
-            isPerf
-              ? 'text-sm text-slate-700 my-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 shadow-[inset_0_0_0_1px_rgba(251,191,36,0.15)]'
-              : 'text-sm text-slate-700 my-1 rounded-lg px-2.5 py-1.5'
-          }
+          className={`my-1 rounded-[10px] border px-3 py-2 text-[14px] leading-[1.7] text-ink-secondary transition-colors duration-150 ${tone}`}
         >
           {children}
         </li>
       )
     },
     strong: ({ children }: { children?: ReactNode }) => (
-      <strong className="text-slate-800 font-semibold">{children}</strong>
+      <strong className="font-semibold text-ink">{children}</strong>
     ),
     blockquote: ({ children }: { children?: ReactNode }) => (
-      <blockquote className="border-l-2 border-slate-300 pl-3 text-sm text-slate-600 my-2">{children}</blockquote>
+      <blockquote className="my-2 border-l-2 border-hairline pl-3 text-[14px] leading-[1.7] text-ink-secondary">
+        {children}
+      </blockquote>
     ),
-    code: ({ children }: { children?: ReactNode }) => (
-      <code className="bg-sky-100 px-1 py-0.5 rounded text-xs text-sky-800 border border-sky-200">{children}</code>
-    ),
+    code: ({ children }: { children?: ReactNode }) => {
+      const text = nodeText(children).trim()
+      const tagTone =
+        text === 'perf'
+          ? 'border-perf/25 bg-perf-soft text-perf'
+          : text === 'bugfix'
+            ? 'border-bug/20 bg-bug-soft text-bug'
+            : text === 'feature'
+              ? 'border-feature/20 bg-feature-soft text-feature'
+              : ''
+
+      if (tagTone) {
+        return (
+          <code
+            className={`mx-0.5 inline-flex items-center rounded-md border px-1.5 py-0.5 align-[1px] font-sans text-[11px] font-semibold leading-none ${tagTone}`}
+          >
+            {children}
+          </code>
+        )
+      }
+
+      return (
+        <code className="mx-0.5 rounded-md border border-hairline-soft bg-black/[0.04] px-1.5 py-0.5 font-mono text-[11.5px] text-ink-secondary">
+          {children}
+        </code>
+      )
+    },
     pre: ({ children }: { children?: ReactNode }) => (
-      <pre className="bg-slate-100 p-2.5 rounded overflow-x-auto text-xs my-2 text-slate-700">{children}</pre>
+      <pre className="my-2 overflow-x-auto rounded-xl border border-hairline-soft bg-black/[0.03] p-3 font-mono text-[12px] leading-relaxed text-ink-secondary">
+        {children}
+      </pre>
     ),
-    hr: () => <hr className="border-slate-200 my-3" />,
+    hr: () => <hr className="my-4 border-hairline-soft" />,
     a: ({ href, children }: { href?: string; children?: ReactNode }) => {
       if (href?.startsWith('#')) {
         const id = href.slice(1)
-        const labelText =
-          typeof children === 'string'
-            ? children
-            : Array.isArray(children)
-              ? children.map(c => (typeof c === 'string' ? c : '')).join('')
-              : '跳转到补丁'
+        const labelText = nodeText(children).trim() || '跳转到补丁'
         return (
           <a
             href={href}
-            className="text-sky-600 hover:text-sky-700 underline underline-offset-2 text-sm"
-            title={labelText || '跳转到补丁'}
-            aria-label={labelText || '跳转到补丁'}
+            className="font-medium text-accent decoration-accent/30 underline-offset-2 transition-colors hover:text-accent-hover hover:underline"
+            title={labelText}
+            aria-label={labelText}
             onClick={e => {
               e.preventDefault()
-              jumpToAnchor(decodeURIComponent(id))
+              jumpToAnchor(id)
             }}
           >
             {children}
           </a>
         )
       }
+
       const external = href?.startsWith('http')
-      const childText =
-        typeof children === 'string'
-          ? children.trim()
-          : Array.isArray(children)
-            ? children.map(c => (typeof c === 'string' ? c : '')).join('').trim()
-            : ''
+      const childText = nodeText(children).trim()
       const isIconOnly = childText === '🔗' || childText === '↗'
+
       return (
         <a
           href={href}
           className={
             isIconOnly
-              ? 'inline-flex items-center justify-center rounded-md px-1.5 py-0.5 text-sky-600 hover:text-sky-700 hover:bg-sky-50 transition-colors text-sm no-underline'
-              : 'text-sky-600 hover:text-sky-700 underline underline-offset-2 text-sm'
+              ? 'ml-0.5 inline-flex h-5 w-5 translate-y-[1px] items-center justify-center rounded-full bg-black/[0.04] text-[11px] leading-none text-ink-tertiary no-underline transition-colors hover:bg-accent-soft hover:text-accent'
+              : 'font-medium text-accent decoration-accent/30 underline-offset-2 transition-colors hover:text-accent-hover hover:underline'
           }
           {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
         >
@@ -354,35 +470,58 @@ export default function SourceDashboard({ sourceName, initialDate }: SourceDashb
 
   const overviewSummaryComponents = {
     ...categorySummaryComponents,
-    // Overall/overview comments should stay compact and neutral;
-    // perf highlighting is reserved for per-subsystem detail blocks.
+    // 总览保持紧凑中性，perf 高亮只留给子系统详情
+    ul: ({ children }: { children?: ReactNode }) => (
+      <ul className="mt-4 space-y-1.5">{children}</ul>
+    ),
     li: ({ children }: { children?: ReactNode }) => (
-      <li className="text-sm text-slate-700 my-1 rounded-lg px-2.5 py-1.5">{children}</li>
+      <li className="rounded-[10px] px-3 py-2 text-[14px] leading-[1.7] text-ink-secondary transition-colors duration-150 hover:bg-black/[0.02]">
+        {children}
+      </li>
     ),
   }
 
   if (loading) {
-    return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
-        <div className="text-center">
-          <div className="text-4xl mb-4">⏳</div>
-          <p className="text-slate-500 text-base">加载中...</p>
-        </div>
-      </div>
-    )
+    return <DashboardSkeleton />
   }
 
+  const dateLabel = selectedDate ? formatDateDisplay(selectedDate) : displayName
+
   return (
-    <div className="min-h-screen bg-slate-50">
-      <div className="max-w-3xl mx-auto px-4 sm:px-6 py-5 sm:py-8">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 sm:mb-8">
-          <div className="flex items-center gap-3">
-            {availableDates.length > 0 && (
+    <div className="min-h-screen bg-canvas">
+      <header className="material sticky top-0 z-40 border-b border-hairline-soft">
+        <div className="mx-auto flex h-14 max-w-3xl items-center gap-2 px-3 sm:px-6">
+          <Link
+            href="/"
+            aria-label="返回首页"
+            className="pressable -ml-1 flex h-9 shrink-0 items-center gap-1 rounded-full pl-1 pr-2 text-ink-secondary hover:text-ink"
+          >
+            <svg viewBox="0 0 20 20" fill="none" className="h-4 w-4" aria-hidden="true">
+              <path
+                d="M12.5 4.5L7 10l5.5 5.5"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <span className="hidden text-[13px] font-medium sm:inline">首页</span>
+          </Link>
+
+          <span className="mx-1 hidden h-4 w-px shrink-0 bg-hairline sm:block" aria-hidden="true" />
+
+          <div className="flex min-w-0 items-center gap-2">
+            <PenguinIcon className="h-5 w-5 shrink-0" />
+            <span className="truncate text-[13.5px] font-semibold text-ink">{displayName}</span>
+          </div>
+
+          {availableDates.length > 0 && (
+            <div className="relative ml-auto shrink-0">
               <select
                 value={selectedDate}
                 onChange={e => setSelectedDate(e.target.value)}
-                className="bg-white border border-slate-300 rounded-lg px-3 py-2 text-base text-slate-700 appearance-none cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 pr-10"
-                style={{ minWidth: '140px' }}
+                aria-label="选择日期"
+                className="pressable h-9 w-[9.25rem] cursor-pointer appearance-none truncate rounded-full border border-hairline bg-white/80 pl-3.5 pr-8 text-[13px] font-medium text-ink shadow-sm outline-none hover:border-black/[0.14] focus-visible:ring-2 focus-visible:ring-accent/30"
               >
                 {availableDates.map(date => (
                   <option key={date} value={date}>
@@ -390,108 +529,135 @@ export default function SourceDashboard({ sourceName, initialDate }: SourceDashb
                   </option>
                 ))}
               </select>
-            )}
-            <h1 className="flex items-center gap-2 text-lg sm:text-xl font-semibold tracking-wide text-slate-900">
-              <PenguinIcon className="h-5 w-5 sm:h-6 sm:w-6 shrink-0" />
-              <span>{displayName}</span>
-            </h1>
-          </div>
+              <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-tertiary" />
+            </div>
+          )}
         </div>
+      </header>
 
-        {summaryBlocks.length > 0 && (
-          <div className="mb-5 sm:mb-8 space-y-3">
-            {summaryBlocks.map((block, idx) => {
-              if (block.isOverview) {
+      <main className="mx-auto max-w-3xl px-4 pb-16 pt-8 sm:px-6 sm:pt-12">
+        <section className="animate-rise">
+          <p className="text-[12px] font-semibold uppercase tracking-[0.16em] text-ink-tertiary">
+            {isToday ? '今日社区动态' : '社区动态'}
+          </p>
+          <h1 className="mt-2 text-[clamp(2rem,7vw,2.75rem)] font-semibold leading-[1.06] tracking-[-0.02em] text-ink">
+            {dateLabel}
+          </h1>
+          <p className="mt-3 text-[15px] text-ink-secondary">{displayName} · AI 聚合摘要</p>
+
+          <div className="mt-5 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+            <StatPill label="全部" value={count} />
+            <StatPill label="Feature" value={typeStats.feature} valueClassName="text-feature" />
+            <StatPill label="Bugfix" value={typeStats.bugfix} valueClassName="text-bug" />
+            <StatPill label="Other" value={typeStats.other} valueClassName="text-ink-secondary" />
+            {isGit && (
+              <span className="col-span-2 inline-flex items-center justify-between gap-1.5 rounded-full border border-hairline-soft bg-white/70 px-3 py-1.5 text-[12.5px] leading-none tabular-nums sm:col-auto sm:justify-start">
+                <span className="text-ink-secondary">变更</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="font-semibold text-feature">+{additions.toLocaleString()}</span>
+                  <span className="text-ink-tertiary">/</span>
+                  <span className="font-semibold text-bug">-{deletions.toLocaleString()}</span>
+                </span>
+              </span>
+            )}
+          </div>
+        </section>
+
+        {overviewBlocks.map((block, idx) => (
+          <div
+            key={`${block.title}-${idx}`}
+            className="animate-rise mt-8 rounded-[20px] border border-hairline-soft bg-white p-5 shadow-card sm:mt-10 sm:p-6"
+            style={{ animationDelay: '70ms' }}
+          >
+            <ReactMarkdown components={overviewSummaryComponents}>{block.markdown}</ReactMarkdown>
+          </div>
+        ))}
+
+        {summaryBlocks.length === 0 && summary && (
+          <div className="animate-rise mt-8 rounded-[20px] border border-hairline-soft bg-white p-5 shadow-card sm:mt-10 sm:p-6">
+            <ReactMarkdown components={categorySummaryComponents}>{summary}</ReactMarkdown>
+          </div>
+        )}
+
+        {detailBlocks.length > 0 && (
+          <section className="mt-9 sm:mt-11">
+            <h2 className="mb-3 px-1 text-[12px] font-semibold uppercase tracking-[0.16em] text-ink-tertiary">
+              子系统动态
+            </h2>
+            <div className="space-y-3">
+              {detailBlocks.map((block, idx) => {
+                const isOpen = !!expandedBlocks[block.title]
+                const stats = summarizeBlock(block.markdown)
+                // 标题由卡片头渲染，正文里去掉重复的 "## xxx"
+                const body = block.markdown.replace(/^##\s+.*\n?/, '')
+                const panelId = `${subsystemCardId(block.title)}-panel`
+
                 return (
                   <div
                     key={`${block.title}-${idx}`}
-                    className="bg-white rounded-xl p-4 sm:p-5 border border-slate-200 shadow-sm"
+                    id={subsystemCardId(block.title)}
+                    className="animate-rise scroll-mt-20 overflow-hidden rounded-[16px] border border-hairline-soft bg-white shadow-card"
+                    style={{ animationDelay: `${Math.min(idx, 6) * 40}ms` }}
                   >
-                    <div className="prose prose-base max-w-none">
-                      <ReactMarkdown components={overviewSummaryComponents}>{block.markdown}</ReactMarkdown>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleBlock(block.title)}
+                      aria-expanded={isOpen}
+                      aria-controls={panelId}
+                      className="group flex w-full items-center gap-2.5 px-4 py-3.5 text-left transition-colors duration-150 hover:bg-black/[0.02] active:bg-black/[0.04] sm:px-5"
+                    >
+                      <span className="text-[14.5px] font-semibold text-ink">{block.title}</span>
+                      <span className="shrink-0 whitespace-nowrap rounded-full bg-black/[0.04] px-2 py-0.5 text-[11.5px] font-medium tabular-nums text-ink-secondary">
+                        {stats.total} 条
+                      </span>
+                      {stats.perf > 0 && (
+                        <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-perf/25 bg-perf-soft px-2 py-0.5 text-[11px] font-semibold text-perf">
+                          <span aria-hidden="true">⚡</span>
+                          {stats.perf}
+                        </span>
+                      )}
+                      {stats.bugfix > 0 && (
+                        <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-bug/20 bg-bug-soft px-2 py-0.5 text-[11px] font-semibold text-bug">
+                          <span aria-hidden="true">🐛</span>
+                          {stats.bugfix}
+                        </span>
+                      )}
+                      <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[12px] text-ink-tertiary">
+                        <span className="hidden sm:inline">{isOpen ? '收起' : '展开'}</span>
+                        <ChevronDown
+                          className={`h-4 w-4 transition-transform duration-300 ease-out-apple ${
+                            isOpen ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </span>
+                    </button>
+
+                    <Collapsible open={isOpen} contentId={panelId}>
+                      <div className="border-t border-hairline-soft px-4 pb-4 pt-3 sm:px-5">
+                        <ReactMarkdown components={categorySummaryComponents}>{body}</ReactMarkdown>
+                      </div>
+                    </Collapsible>
                   </div>
                 )
-              }
-
-              const isOpen = !!expandedBlocks[block.title]
-              const stats = summarizeBlock(block.markdown)
-              // 标题由卡片头渲染，正文里去掉重复的 "## xxx"
-              const body = block.markdown.replace(/^##\s+.*\n?/, '')
-
-              return (
-                <div
-                  key={`${block.title}-${idx}`}
-                  id={subsystemCardId(block.title)}
-                  className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden scroll-mt-4"
-                >
-                  <button
-                    type="button"
-                    onClick={() => toggleBlock(block.title)}
-                    aria-expanded={isOpen}
-                    className="w-full flex flex-wrap items-center gap-x-2.5 gap-y-1 px-4 sm:px-5 py-3 text-left hover:bg-slate-50 transition-colors"
-                  >
-                    <span className="text-sm font-semibold text-sky-700">{block.title}</span>
-                    <span className="text-xs text-slate-400">{stats.total} 条</span>
-                    {stats.perf > 0 && (
-                      <span className="text-xs rounded-md bg-amber-50 text-amber-700 border border-amber-200 px-1.5 py-0.5">
-                        ⚡ {stats.perf}
-                      </span>
-                    )}
-                    {stats.bugfix > 0 && (
-                      <span className="text-xs rounded-md bg-rose-50 text-rose-700 border border-rose-200 px-1.5 py-0.5">
-                        🐛 {stats.bugfix}
-                      </span>
-                    )}
-                    <span className="ml-auto text-slate-400 text-xs">{isOpen ? '收起 ▲' : '展开 ▼'}</span>
-                  </button>
-                  {isOpen && (
-                    <div className="px-4 sm:px-5 pb-4 prose prose-base max-w-none">
-                      <ReactMarkdown components={categorySummaryComponents}>{body}</ReactMarkdown>
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        )}
-        {summaryBlocks.length === 0 && summary && (
-          <div className="bg-white rounded-xl p-4 sm:p-5 mb-5 sm:mb-8 border border-slate-200 shadow-sm">
-            <div className="prose prose-base max-w-none">
-              <ReactMarkdown components={categorySummaryComponents}>{summary}</ReactMarkdown>
+              })}
             </div>
-          </div>
+          </section>
         )}
 
         {count === 0 ? (
-          <div className="text-center py-12 sm:py-16">
-            <div className="text-5xl sm:text-6xl mb-4">📭</div>
-            <h3 className="text-lg font-medium text-slate-700 mb-2">暂无内容</h3>
-            <p className="text-base text-slate-500">还没有抓取到数据</p>
+          <div className="mt-10 rounded-[20px] border border-dashed border-hairline bg-white/60 px-6 py-16 text-center">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-black/[0.04] text-2xl">
+              📭
+            </div>
+            <h3 className="mt-4 text-[15px] font-semibold text-ink">暂无内容</h3>
+            <p className="mt-1 text-[13.5px] text-ink-secondary">还没有抓取到数据</p>
           </div>
         ) : (
-          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-base">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <span className="text-slate-500">{displayName}</span>
-                <span className="text-slate-900 font-semibold">{count} 条</span>
-                <span className="text-slate-300">|</span>
-                <span className={TYPE_COLOR.feature}>Feature {typeStats.feature}</span>
-                <span className={TYPE_COLOR.bugfix}>Bugfix {typeStats.bugfix}</span>
-                <span className={TYPE_COLOR.other}>Other {typeStats.other}</span>
-              </div>
-              {isGit && (
-                <span className="text-slate-500">
-                  <span className="text-emerald-600">+{additions.toLocaleString()}</span>
-                  <span className="text-slate-300 mx-1">/</span>
-                  <span className="text-rose-600">-{deletions.toLocaleString()}</span>
-                </span>
-              )}
-            </div>
-            <p className="mt-2 text-sm text-slate-500">补丁明细列表已隐藏，仅展示摘要与统计信息。</p>
-          </div>
+          <p className="mt-9 text-center text-[12px] leading-relaxed text-ink-tertiary">
+            补丁明细列表已隐藏，仅展示摘要与统计信息。
+          </p>
         )}
-      </div>
+      </main>
     </div>
   )
 }
